@@ -1,0 +1,156 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main, master, 'feature/**', 'fix/**']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+# Keep only the newest run for each branch; rapid source commits must not
+# queue several expensive macOS/Xcode builds for intermediate revisions.
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Use macOS 15 Intel to avoid the reported macOS ARM64 hosted-runner capacity issue.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify available Xcode and iOS SDK
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install tools
+        run: |
+          brew install xcodegen ldid php
+          xcodegen --version
+          php --version
+
+      - name: Verify source files
+        run: |
+          test -f Sources/Info.plist || (echo "❌ Info.plist MISSING" && exit 1)
+          for f in main AppDelegate TestViewController FridaController APFPrefs APFFilter APFMenu APFLogManager APFLogViewerController APFMainTabController APFOperationMonitor APFOperationMonitorViewController APFJSONEditorKit APFJSONModifierController APFRequestHookController APFBlockedURLController; do
+            test -f "Sources/$f.m" || (echo "❌ $f.m MISSING" && exit 1)
+          done
+          echo "✅ Files OK"
+
+      - name: Clean old project
+        run: |
+          rm -rf FridaTest.xcodeproj build
+
+      - name: Download frida-core devkit
+        env:
+          FRIDA_VER: "16.7.19"
+        run: |
+          set -euo pipefail
+          mkdir -p frida-core
+          URL="https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-core-devkit-${FRIDA_VER}-ios-arm64.tar.xz"
+          curl --retry 3 --retry-all-errors -L -f -o /tmp/frida.tar.xz "$URL"
+          echo "Using pinned Frida Core devkit ${FRIDA_VER}"
+          tar xf /tmp/frida.tar.xz -C frida-core
+          test -f frida-core/libfrida-core.a || exit 1
+          PINNED_FRIDA_VERSION="$FRIDA_VER"
+          test "$PINNED_FRIDA_VERSION" = "16.7.19"
+
+      - name: Bundle & Validate JS Syntax
+        run: |
+          tr -d '\r' < frida-agent.js > Sources/frida-agent-bundle.js
+          cmp -s frida-agent.js Sources/frida-agent-bundle.js
+          node --check frida-agent.js
+          node --check Sources/frida-agent-bundle.js
+          node --test --test-concurrency=1 tests/*.test.js
+          cmp -s frida-agent.js Sources/frida-agent-bundle.js
+          php -l server/receive-orders.php
+          plutil -lint Sources/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Sources/Info.plist | grep -Fx "6.6.12"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Sources/Info.plist | grep -Fx "158"
+          cc -O1 -Wall -Wextra -o /tmp/gunzip_test tests/native/gunzip_logic_test.c -lz && /tmp/gunzip_test
+          echo "✅ JS syntax, native/source and endpoint regression tests passed"
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+          PBX="FridaTest.xcodeproj/project.pbxproj"
+          sed -i '' -E 's/objectVersion = [0-9]+;/objectVersion = 60;/g' "$PBX"
+
+      - name: Build app
+        run: |
+          set -o pipefail
+          # Keep the build log outside DerivedData: xcodebuild clean/build owns `build/`.
+          LOG_DIR="build-logs"
+          mkdir -p "$LOG_DIR"
+          xcodebuild \
+            -project FridaTest.xcodeproj \
+            -scheme FridaTestApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            -resultBundlePath build/AutoPick-Build158.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            clean build 2>&1 | tee "$LOG_DIR/xcodebuild.log"
+
+      - name: Upload Xcode diagnostics (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoPick-Pro-v6.6.12-build158-xcode-diagnostics
+          path: |
+            build-logs/xcodebuild.log
+            build/AutoPick-Build158.xcresult
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Verify .app bundle
+        run: |
+          APP="build/Build/Products/Release-iphoneos/FridaTestApp.app"
+          test -f "$APP/Info.plist" || exit 1
+          test -f "$APP/frida-agent-bundle.js" || exit 1
+          echo "✅ Bundle Verified"
+
+      - name: Package + Sign IPA
+        run: |
+          APP="build/Build/Products/Release-iphoneos/FridaTestApp.app"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          ldid -Sentitlements.plist Payload/FridaTestApp.app/FridaTestApp
+          zip -qr AutoPick-Pro-v6.6.12-build158.ipa Payload
+          unzip -t AutoPick-Pro-v6.6.12-build158.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoPick-Pro-v6.6.12-build158-ipa
+          path: AutoPick-Pro-v6.6.12-build158.ipa
+          retention-days: 30
+
+      - name: Package full repository source ZIP
+        run: |
+          set -euo pipefail
+          ARCHIVE="AutoPick-Pro-v6.6.12-build158-source.zip"
+          rm -f "$ARCHIVE"
+          # Export every tracked repository file (sources, tests, scripts, workflows and docs).
+          # git archive excludes the .git database and transient CI build products.
+          git archive --format=zip --prefix=AutoPick-Pro-v6.6.12-build158/ HEAD -o "$ARCHIVE"
+          unzip -t "$ARCHIVE"
+          unzip -Z1 "$ARCHIVE" | grep -q '/Sources/'
+          unzip -Z1 "$ARCHIVE" | grep -q '/tests/'
+          unzip -Z1 "$ARCHIVE" | grep -q '/.github/workflows/build.yml'
+
+      - name: Upload source ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoPick-Pro-v6.6.12-build158-source
+          path: AutoPick-Pro-v6.6.12-build158-source.zip
+          retention-days: 30
